@@ -42,8 +42,13 @@ MODULE cp_dbcsr_api
         dbcsr_type_real_8, dbcsr_type_symmetric, dbcsr_valid_index_prv => dbcsr_valid_index, &
         dbcsr_verify_matrix_prv => dbcsr_verify_matrix, dbcsr_work_create_prv => dbcsr_work_create
    USE dbm_api,                         ONLY: &
-        dbm_add, dbm_clear, dbm_copy, dbm_create, dbm_distribution_new, dbm_distribution_obj, &
-        dbm_iterator, dbm_redistribute, dbm_scale, dbm_transpose, dbm_type, dbm_zero
+        dbm_add, dbm_clear, dbm_copy, dbm_create, dbm_create_from_template, &
+        dbm_distribution_is_same, dbm_distribution_new, dbm_distribution_obj, dbm_get_block_p, &
+        dbm_get_col_block_sizes, dbm_get_distribution, dbm_get_local_cols, dbm_get_local_rows, &
+        dbm_get_name, dbm_get_nze, dbm_get_row_block_sizes, dbm_iterator, &
+        dbm_iterator_blocks_left, dbm_iterator_next_block, dbm_iterator_num_blocks, &
+        dbm_iterator_start, dbm_iterator_stop, dbm_multiply, dbm_redistribute, dbm_release, &
+        dbm_reserve_blocks, dbm_scale, dbm_transpose, dbm_type, dbm_zero
    USE kinds,                           ONLY: dp,&
                                               int_8
    USE message_passing,                 ONLY: mp_comm_type
@@ -146,6 +151,7 @@ MODULE cp_dbcsr_api
       PRIVATE
       TYPE(dbcsr_type_prv)  :: dbcsr = dbcsr_type_prv()
       TYPE(dbm_type) :: dbm = dbm_type()
+      CHARACTER :: matrix_type = dbcsr_type_no_symmetry
    END TYPE dbcsr_type
 
    TYPE dbcsr_distribution_type
@@ -227,6 +233,10 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_add_prv(matrix_a%dbcsr, matrix_b%dbcsr, alpha_scalar, beta_scalar)
       ELSE
+         IF ((matrix_a%matrix_type /= dbcsr_type_no_symmetry) .NEQV. &
+             (matrix_b%matrix_type /= dbcsr_type_no_symmetry)) THEN
+            CPABORT("Summing general with symmetric matrix NYI")
+         END IF
          IF (alpha_scalar /= 1.0_dp .OR. beta_scalar /= 1.0_dp) CPABORT("Not yet implemented for DBM.")
          CALL dbm_add(matrix_a%dbm, matrix_b%dbm)
       END IF
@@ -255,10 +265,42 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(IN)                       :: matrix
       TYPE(dbcsr_type), INTENT(INOUT)                    :: redist
 
+      INTEGER, DIMENSION(:), POINTER                     :: cbs_in, cbs_out, rbs_in, rbs_out
+      LOGICAL                                            :: same_blocking
+      TYPE(dbm_type)                                     :: mat_full
+
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_complete_redistribute_prv(matrix%dbcsr, redist%dbcsr)
       ELSE
-         CALL dbm_redistribute(matrix%dbm, redist%dbm)
+         IF (matrix%matrix_type /= dbcsr_type_no_symmetry .AND. &
+             redist%matrix_type == dbcsr_type_no_symmetry) THEN
+            CPABORT("Can not redistribute a symmetric matrix into a non-symmetric one")
+         END IF
+
+         IF (matrix%matrix_type /= dbcsr_type_no_symmetry .AND. &
+             redist%matrix_type /= dbcsr_type_no_symmetry) THEN
+            rbs_in => dbm_get_row_block_sizes(matrix%dbm)
+            cbs_in => dbm_get_col_block_sizes(matrix%dbm)
+            rbs_out => dbm_get_row_block_sizes(redist%dbm)
+            cbs_out => dbm_get_col_block_sizes(redist%dbm)
+            same_blocking = (SIZE(rbs_in) == SIZE(rbs_out)) .AND. (SIZE(cbs_in) == SIZE(cbs_out))
+            IF (same_blocking) same_blocking = ALL(rbs_in == rbs_out) .AND. ALL(cbs_in == cbs_out)
+            IF (same_blocking) THEN
+               CALL dbm_redistribute(matrix%dbm, redist%dbm)
+            ELSE
+               CALL dbm_create_from_template(mat_full, name=dbm_get_name(matrix%dbm), &
+                                             template=matrix%dbm)
+               CALL dbm_desymmetrize(matrix%dbm, matrix%matrix_type, mat_full)
+               CALL dbm_redistribute(mat_full, redist%dbm)
+               CALL dbm_release(mat_full)
+               CALL dbm_drop_lower_triangle(redist%dbm)
+            END IF
+         ELSE
+            CALL dbm_redistribute(matrix%dbm, redist%dbm)
+            IF (redist%matrix_type /= dbcsr_type_no_symmetry) THEN
+               CALL dbm_drop_lower_triangle(redist%dbm)
+            END IF
+         END IF
       END IF
    END SUBROUTINE dbcsr_complete_redistribute
 
@@ -276,6 +318,10 @@ CONTAINS
       CHARACTER(LEN=*), INTENT(IN), OPTIONAL             :: name
       LOGICAL, INTENT(IN), OPTIONAL                      :: keep_sparsity, keep_imaginary
 
+      CHARACTER                                          :: my_matrix_type
+      LOGICAL                                            :: my_keep_sparsity
+      TYPE(dbm_type)                                     :: mat_a_full
+
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_copy_prv(matrix_b%dbcsr, matrix_a%dbcsr, name=name, &
                              keep_sparsity=keep_sparsity, keep_imaginary=keep_imaginary)
@@ -283,7 +329,24 @@ CONTAINS
          IF (PRESENT(name) .OR. PRESENT(keep_imaginary)) THEN
             CPABORT("Not yet implemented for DBM.")
          END IF
-         CALL dbm_copy(matrix_b%dbm, matrix_a%dbm, keep_sparsity=keep_sparsity)
+         my_keep_sparsity = .FALSE.
+         IF (PRESENT(keep_sparsity)) my_keep_sparsity = keep_sparsity
+         IF (my_keep_sparsity) THEN
+            IF (matrix_a%matrix_type /= dbcsr_type_no_symmetry .AND. &
+                matrix_b%matrix_type == dbcsr_type_no_symmetry) THEN
+               CALL dbm_create_from_template(mat_a_full, name=dbm_get_name(matrix_a%dbm), &
+                                             template=matrix_a%dbm)
+               CALL dbm_desymmetrize(matrix_a%dbm, matrix_a%matrix_type, mat_a_full)
+               CALL dbm_copy(matrix_b%dbm, mat_a_full, keep_sparsity=.TRUE.)
+               CALL dbm_release(mat_a_full)
+            ELSE
+               CALL dbm_copy(matrix_b%dbm, matrix_a%dbm, keep_sparsity=.TRUE.)
+            END IF
+         ELSE
+            my_matrix_type = matrix_a%matrix_type
+            CALL dbm_copy(matrix_b%dbm, matrix_a%dbm, keep_sparsity=.FALSE.)
+            matrix_b%matrix_type = my_matrix_type
+         END IF
       END IF
    END SUBROUTINE dbcsr_copy
 
@@ -314,7 +377,13 @@ CONTAINS
                                col_blk_size=col_blk_size, nze=0, data_type=dbcsr_type_real_8, &
                                reuse_arrays=reuse_arrays, mutable_work=mutable_work)
       ELSE
-         IF (matrix_type /= dbcsr_type_no_symmetry .OR. PRESENT(reuse_arrays) .OR. PRESENT(mutable_work)) THEN
+         IF (matrix_type /= dbcsr_type_no_symmetry .AND. &
+             matrix_type /= dbcsr_type_symmetric .AND. &
+             matrix_type /= dbcsr_type_antisymmetric) THEN
+            CPABORT("Invalid matrix_type: "//matrix_type)
+         END IF
+         matrix%matrix_type = matrix_type
+         IF (PRESENT(reuse_arrays) .OR. PRESENT(mutable_work)) THEN
             CPABORT("Not yet implemented for DBM.")
          END IF
          CALL dbm_create(matrix=matrix%dbm, name=name, dist=dist%dbm, &
@@ -346,6 +415,8 @@ CONTAINS
          OPTIONAL, POINTER                               :: row_blk_size, col_blk_size
       LOGICAL, INTENT(IN), OPTIONAL                      :: reuse_arrays, mutable_work
 
+      CHARACTER                                          :: my_matrix_type
+
       IF (USE_DBCSR_BACKEND) THEN
          IF (PRESENT(dist)) THEN
             CALL dbcsr_create_prv(matrix=matrix%dbcsr, name=name, template=template%dbcsr, &
@@ -361,6 +432,17 @@ CONTAINS
                                   mutable_work=mutable_work)
          END IF
       ELSE
+         IF (PRESENT(matrix_type)) THEN
+            IF (matrix_type /= dbcsr_type_no_symmetry .AND. &
+                matrix_type /= dbcsr_type_symmetric .AND. &
+                matrix_type /= dbcsr_type_antisymmetric) THEN
+               CPABORT("Invalid matrix_type: "//matrix_type)
+            END IF
+            my_matrix_type = matrix_type
+         ELSE
+            my_matrix_type = template%matrix_type
+         END IF
+         matrix%matrix_type = my_matrix_type
          CPABORT("Not yet implemented for DBM.")
       END IF
    END SUBROUTINE dbcsr_create_template
@@ -377,7 +459,8 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_desymmetrize_prv(matrix_a%dbcsr, matrix_b%dbcsr)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         CALL dbm_desymmetrize(matrix_a%dbm, matrix_a%matrix_type, matrix_b%dbm)
+         matrix_b%matrix_type = dbcsr_type_no_symmetry
       END IF
    END SUBROUTINE dbcsr_desymmetrize
 
@@ -685,6 +768,7 @@ CONTAINS
          IF (PRESENT(distribution)) distribution%dbcsr = my_distribution
          IF (PRESENT(group)) CALL group%set_handle(group_handle)
       ELSE
+         IF (PRESENT(matrix_type)) matrix_type = matrix%matrix_type
          CPABORT("Not yet implemented for DBM.")
       END IF
    END SUBROUTINE dbcsr_get_info
@@ -701,7 +785,7 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          matrix_type = dbcsr_get_matrix_type_prv(matrix%dbcsr)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         matrix_type = matrix%matrix_type
       END IF
    END FUNCTION dbcsr_get_matrix_type
 
@@ -730,10 +814,33 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(IN)                       :: matrix
       REAL(KIND=dp)                                      :: occupation
 
+      INTEGER                                            :: nfullcols, nfullrows
+      INTEGER(KIND=int_8)                                :: denom, nze_global
+      INTEGER, DIMENSION(:), POINTER                     :: col_blk_size, row_blk_size
+
       IF (USE_DBCSR_BACKEND) THEN
          occupation = dbcsr_get_occupation_prv(matrix%dbcsr)
       ELSE
+         row_blk_size => dbm_get_row_block_sizes(matrix%dbm)
+         col_blk_size => dbm_get_col_block_sizes(matrix%dbm)
+         nfullrows = SUM(row_blk_size)
+         nfullcols = SUM(col_blk_size)
+         nze_global = INT(dbm_get_nze(matrix%dbm), KIND=int_8)
+         ! TODO: CALL group%sum(nze_global) once DBM exposes communicator.
          CPABORT("Not yet implemented for DBM.")
+         IF (nfullrows == 0 .OR. nfullcols == 0) THEN
+            occupation = 0.0_dp
+         ELSE IF (matrix%matrix_type /= dbcsr_type_no_symmetry) THEN
+            denom = INT(nfullrows, KIND=int_8)*INT(nfullrows + 1, KIND=int_8) + &
+                    SUM(INT(row_blk_size, KIND=int_8)*INT(row_blk_size - 1, KIND=int_8))
+            IF (2_int_8*nze_global == denom) THEN
+               occupation = 1.0_dp
+            ELSE
+               occupation = 2.0_dp*REAL(nze_global, dp)/REAL(denom, dp)
+            END IF
+         ELSE
+            occupation = REAL(nze_global, dp)/(REAL(nfullrows, dp)*REAL(nfullcols, dp))
+         END IF
       END IF
    END FUNCTION dbcsr_get_occupation
 
@@ -768,7 +875,7 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          has_symmetry = dbcsr_has_symmetry_prv(matrix%dbcsr)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         has_symmetry = (matrix%matrix_type /= dbcsr_type_no_symmetry)
       END IF
    END FUNCTION dbcsr_has_symmetry
 
@@ -932,7 +1039,7 @@ CONTAINS
                              retain_sparsity, filter_eps, flop)
       CHARACTER(LEN=1), INTENT(IN)                       :: transa, transb
       REAL(KIND=dp), INTENT(IN)                          :: alpha
-      TYPE(dbcsr_type), INTENT(IN)                       :: matrix_a, matrix_b
+      TYPE(dbcsr_type), INTENT(IN), TARGET               :: matrix_a, matrix_b
       REAL(KIND=dp), INTENT(IN)                          :: beta
       TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix_c
       INTEGER, INTENT(IN), OPTIONAL                      :: first_row, last_row, first_column, &
@@ -941,12 +1048,70 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN), OPTIONAL                :: filter_eps
       INTEGER(int_8), INTENT(OUT), OPTIONAL              :: flop
 
+      LOGICAL                                            :: my_retain_sparsity, my_transa, my_transb
+      TYPE(dbm_type), POINTER                            :: mat_a_p, mat_b_p
+      TYPE(dbm_type), TARGET                             :: mat_a_full, mat_b_full
+
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_multiply_prv(transa, transb, alpha, matrix_a%dbcsr, matrix_b%dbcsr, beta, &
                                  matrix_c%dbcsr, first_row, last_row, first_column, last_column, &
                                  first_k, last_k, retain_sparsity, filter_eps=filter_eps, flop=flop)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         IF (PRESENT(first_row) .OR. PRESENT(last_row) .OR. &
+             PRESENT(first_column) .OR. PRESENT(last_column) .OR. &
+             PRESENT(first_k) .OR. PRESENT(last_k)) THEN
+            CPABORT("Not yet implemented for DBM.")
+         END IF
+
+         SELECT CASE (transa)
+         CASE ('N', 'n')
+            my_transa = .FALSE.
+         CASE ('T', 't')
+            my_transa = .TRUE.
+         CASE DEFAULT
+            CPABORT("Invalid transa: "//transa)
+         END SELECT
+
+         SELECT CASE (transb)
+         CASE ('N', 'n')
+            my_transb = .FALSE.
+         CASE ('T', 't')
+            my_transb = .TRUE.
+         CASE DEFAULT
+            CPABORT("Invalid transb: "//transb)
+         END SELECT
+
+         IF (matrix_a%matrix_type /= dbcsr_type_no_symmetry) THEN
+            CALL dbm_create_from_template(mat_a_full, name=dbm_get_name(matrix_a%dbm), &
+                                          template=matrix_a%dbm)
+            CALL dbm_desymmetrize(matrix_a%dbm, matrix_a%matrix_type, mat_a_full)
+            mat_a_p => mat_a_full
+         ELSE
+            mat_a_p => matrix_a%dbm
+         END IF
+
+         IF (matrix_b%matrix_type /= dbcsr_type_no_symmetry) THEN
+            CALL dbm_create_from_template(mat_b_full, name=dbm_get_name(matrix_b%dbm), &
+                                          template=matrix_b%dbm)
+            CALL dbm_desymmetrize(matrix_b%dbm, matrix_b%matrix_type, mat_b_full)
+            mat_b_p => mat_b_full
+         ELSE
+            mat_b_p => matrix_b%dbm
+         END IF
+
+         CALL dbm_multiply(transa=my_transa, transb=my_transb, &
+                           alpha=alpha, matrix_a=mat_a_p, matrix_b=mat_b_p, &
+                           beta=beta, matrix_c=matrix_c%dbm, &
+                           retain_sparsity=retain_sparsity, filter_eps=filter_eps, flop=flop)
+
+         IF (matrix_a%matrix_type /= dbcsr_type_no_symmetry) CALL dbm_release(mat_a_full)
+         IF (matrix_b%matrix_type /= dbcsr_type_no_symmetry) CALL dbm_release(mat_b_full)
+
+         my_retain_sparsity = .FALSE.
+         IF (PRESENT(retain_sparsity)) my_retain_sparsity = retain_sparsity
+         IF (matrix_c%matrix_type /= dbcsr_type_no_symmetry .AND. .NOT. my_retain_sparsity) THEN
+            CALL dbm_drop_lower_triangle(matrix_c%dbm)
+         END IF
       END IF
    END SUBROUTINE dbcsr_multiply
 
@@ -981,7 +1146,8 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_release_prv(matrix%dbcsr)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         CALL dbm_release(matrix%dbm)
+         matrix%matrix_type = dbcsr_type_no_symmetry
       END IF
    END SUBROUTINE dbcsr_release
 
@@ -1075,10 +1241,36 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(INOUT)                    :: transposed
       TYPE(dbcsr_type), INTENT(IN)                       :: normal
 
+      INTEGER                                            :: col, row
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: block
+      TYPE(dbm_iterator)                                 :: iter
+
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_transposed_prv(transposed%dbcsr, normal%dbcsr)
       ELSE
-         CALL dbm_transpose(transposed%dbm, normal%dbm)
+         IF (normal%matrix_type == dbcsr_type_no_symmetry) THEN
+            CALL dbm_transpose(transposed%dbm, normal%dbm)
+         ELSE
+            IF (dbm_distribution_is_same(dbm_get_distribution(transposed%dbm), &
+                                         dbm_get_distribution(normal%dbm))) THEN
+               CALL dbm_copy(transposed%dbm, normal%dbm)
+            ELSE
+               CALL dbm_redistribute(normal%dbm, transposed%dbm)
+            END IF
+!$OMP PARALLEL DEFAULT(NONE) SHARED(transposed, normal) PRIVATE(iter, row, col, block)
+            CALL dbm_iterator_start(iter, transposed%dbm)
+            DO WHILE (dbm_iterator_blocks_left(iter))
+               CALL dbm_iterator_next_block(iter, row, col, block)
+               IF (row == col) THEN
+                  block(:, :) = TRANSPOSE(block(:, :))
+               ELSE IF (normal%matrix_type == dbcsr_type_antisymmetric) THEN
+                  block(:, :) = -block(:, :)
+               END IF
+            END DO
+            CALL dbm_iterator_stop(iter)
+!$OMP END PARALLEL
+         END IF
+         transposed%matrix_type = normal%matrix_type
       END IF
    END SUBROUTINE dbcsr_transposed
 
@@ -1143,14 +1335,149 @@ CONTAINS
 !> \param RESULT ...
 ! **************************************************************************************************
    SUBROUTINE dbcsr_dot_threadsafe(matrix_a, matrix_b, RESULT)
-      TYPE(dbcsr_type), INTENT(IN)                       :: matrix_a, matrix_b
+      TYPE(dbcsr_type), INTENT(IN), TARGET               :: matrix_a, matrix_b
       REAL(KIND=dp), INTENT(INOUT)                       :: result
+
+      INTEGER                                            :: i, j, row
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: local_cols, local_rows
+      REAL(KIND=dp)                                      :: dot_diag
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: block_a, block_b
+      TYPE(dbcsr_type), POINTER                          :: matrix_a_p, matrix_b_p
 
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_dot_prv(matrix_a%dbcsr, matrix_b%dbcsr, RESULT)
       ELSE
+         IF ((matrix_a%matrix_type /= dbcsr_type_no_symmetry) .NEQV. &
+             (matrix_b%matrix_type /= dbcsr_type_no_symmetry)) THEN
+            CPABORT("Mismatched symmetry in dbcsr_dot_threadsafe")
+         END IF
+         ! TODO: CALL dbm_dot(matrix_a%dbm, matrix_b%dbm, RESULT) once implemented in DBM.
          CPABORT("Not yet implemented for DBM.")
+
+         IF (matrix_a%matrix_type /= dbcsr_type_no_symmetry) THEN
+            CALL dbm_get_local_rows(matrix_a%dbm, local_rows)
+            CALL dbm_get_local_cols(matrix_a%dbm, local_cols)
+            matrix_a_p => matrix_a ! Hacky workaround to shake the INTENT(IN).
+            matrix_b_p => matrix_b
+            dot_diag = 0.0_dp
+            i = 1
+            j = 1
+            DO WHILE (i <= SIZE(local_rows) .AND. j <= SIZE(local_cols))
+               IF (local_rows(i) < local_cols(j)) THEN
+                  i = i + 1
+               ELSE IF (local_rows(i) > local_cols(j)) THEN
+                  j = j + 1
+               ELSE
+                  row = local_rows(i)
+                  CALL dbm_get_block_p(matrix_a_p%dbm, row, row, block_a)
+                  IF (ASSOCIATED(block_a)) THEN
+                     CALL dbm_get_block_p(matrix_b_p%dbm, row, row, block_b)
+                     IF (ASSOCIATED(block_b)) THEN
+                        dot_diag = dot_diag + SUM(block_a*block_b)
+                     END IF
+                  END IF
+                  i = i + 1
+                  j = j + 1
+               END IF
+            END DO
+            ! TODO: CALL group%sum(dot_diag) once DBM exposes communicator.
+            RESULT = 2.0_dp*RESULT - dot_diag
+         END IF
       END IF
    END SUBROUTINE dbcsr_dot_threadsafe
+
+! **************************************************************************************************
+!> \brief Desymmetrizes a symmetric or antisymmetric DBM matrix into matrix_b.
+!> \param matrix_a ...
+!> \param matrix_type ...
+!> \param matrix_b ...
+! **************************************************************************************************
+   SUBROUTINE dbm_desymmetrize(matrix_a, matrix_type, matrix_b)
+      TYPE(dbm_type), INTENT(IN)                         :: matrix_a
+      CHARACTER, INTENT(IN)                              :: matrix_type
+      TYPE(dbm_type), INTENT(INOUT)                      :: matrix_b
+
+      INTEGER                                            :: col, row
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: block
+      TYPE(dbm_iterator)                                 :: iter
+      TYPE(dbm_type)                                     :: mat_tr
+
+      IF (dbm_distribution_is_same(dbm_get_distribution(matrix_b), &
+                                   dbm_get_distribution(matrix_a))) THEN
+         CALL dbm_copy(matrix_b, matrix_a)
+      ELSE
+         CALL dbm_redistribute(matrix_a, matrix_b)
+      END IF
+
+      IF (matrix_type /= dbcsr_type_no_symmetry) THEN
+         CALL dbm_create_from_template(mat_tr, name=dbm_get_name(matrix_b), template=matrix_b)
+         CALL dbm_transpose(mat_tr, matrix_b)
+!$OMP PARALLEL DEFAULT(NONE) SHARED(mat_tr) PRIVATE(iter, row, col, block)
+         CALL dbm_iterator_start(iter, mat_tr)
+         DO WHILE (dbm_iterator_blocks_left(iter))
+            CALL dbm_iterator_next_block(iter, row, col, block)
+            IF (row == col) block(:, :) = 0.0_dp
+         END DO
+         CALL dbm_iterator_stop(iter)
+!$OMP END PARALLEL
+         IF (matrix_type == dbcsr_type_symmetric) THEN
+            CALL dbm_add(matrix_b, mat_tr)
+         ELSE IF (matrix_type == dbcsr_type_antisymmetric) THEN
+            CALL dbm_scale(mat_tr, -1.0_dp)
+            CALL dbm_add(matrix_b, mat_tr)
+         ELSE
+            CPABORT("Invalid matrix_type")
+         END IF
+         CALL dbm_release(mat_tr)
+      END IF
+   END SUBROUTINE dbm_desymmetrize
+
+! **************************************************************************************************
+!> \brief Removes all lower-triangle blocks (row > col) from a DBM matrix.
+!> \param matrix ...
+! **************************************************************************************************
+   SUBROUTINE dbm_drop_lower_triangle(matrix)
+      TYPE(dbm_type), INTENT(INOUT)                      :: matrix
+
+      INTEGER                                            :: col, nblks, row
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: cols, rows
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: dst_block, src_block
+      TYPE(dbm_iterator)                                 :: iter
+      TYPE(dbm_type)                                     :: tmp
+
+      CALL dbm_create_from_template(tmp, name=dbm_get_name(matrix), template=matrix)
+
+!$OMP PARALLEL DEFAULT(NONE) SHARED(matrix, tmp) PRIVATE(iter, nblks, rows, cols, row, col, src_block, dst_block)
+      CALL dbm_iterator_start(iter, matrix)
+      ALLOCATE (rows(dbm_iterator_num_blocks(iter)), cols(dbm_iterator_num_blocks(iter)))
+      nblks = 0
+      DO WHILE (dbm_iterator_blocks_left(iter))
+         CALL dbm_iterator_next_block(iter, row, col)
+         IF (row <= col) THEN
+            nblks = nblks + 1
+            rows(nblks) = row
+            cols(nblks) = col
+         END IF
+      END DO
+      CALL dbm_iterator_stop(iter)
+
+      CALL dbm_reserve_blocks(tmp, rows(1:nblks), cols(1:nblks))
+      DEALLOCATE (rows, cols)
+
+      CALL dbm_iterator_start(iter, matrix)
+      DO WHILE (dbm_iterator_blocks_left(iter))
+         CALL dbm_iterator_next_block(iter, row, col, src_block)
+         IF (row <= col) THEN
+            CALL dbm_get_block_p(tmp, row, col, dst_block)
+            CPASSERT(ASSOCIATED(dst_block))
+            dst_block(:, :) = src_block(:, :)
+         END IF
+      END DO
+      CALL dbm_iterator_stop(iter)
+!$OMP END PARALLEL
+
+      CALL dbm_release(matrix)
+      matrix = tmp
+   END SUBROUTINE dbm_drop_lower_triangle
 
 END MODULE cp_dbcsr_api
