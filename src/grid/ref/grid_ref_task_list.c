@@ -390,38 +390,14 @@ static void collocate_one_grid_level(
 // explicit barrier eliminates occasional seg faults with icc compiled binaries.
 #pragma omp barrier
 
-    // Merge thread-local grids via an efficient tree reduction.
-    const int nreduction_cycles = ceil(log(nthreads) / log(2)); // tree depth
-    for (int icycle = 1; icycle <= nreduction_cycles; icycle++) {
-      // Threads are divided into groups, whose size doubles with each cycle.
-      // After a cycle the reduced data is stored at first thread of each group.
-      const int group_size = 1 << icycle; // 2**icycle
-      const int igroup = ithread / group_size;
-      const int dest_thread = igroup * group_size;
-      const int src_thread = dest_thread + group_size / 2;
-      // The last group might actually be a bit smaller.
-      const int actual_group_size = imin(group_size, nthreads - dest_thread);
-      // Parallelize summation by dividing grid points across group members.
-      const int rank = modulo(ithread, group_size); // position within the group
-      const int64_t lb = ((int64_t)npts_local_total * rank) / actual_group_size;
-      const int64_t ub =
-          ((int64_t)npts_local_total * (rank + 1)) / actual_group_size;
-      if (src_thread < nthreads) {
-        GRID_PRAGMA_SIMD_LOOP
-        for (int i = (int)lb; i < (int)ub; i++) {
-          task_list->threadlocals[dest_thread][i] +=
-              task_list->threadlocals[src_thread][i];
-        }
+    // Sum thread-local grids directly into the shared output grid.
+#pragma omp for schedule(static)
+    for (int i = 0; i < npts_local_total; i++) {
+      double sum = 0.0;
+      for (int t = 0; t < nthreads; t++) {
+        sum += task_list->threadlocals[t][i];
       }
-#pragma omp barrier
-    }
-
-    // Copy final result from first thread into shared grid.
-    const int64_t lb = ((int64_t)npts_local_total * ithread) / nthreads;
-    const int64_t ub = ((int64_t)npts_local_total * (ithread + 1)) / nthreads;
-    GRID_PRAGMA_SIMD_LOOP
-    for (int i = (int)lb; i < (int)ub; i++) {
-      grid->host_buffer[i] = task_list->threadlocals[0][i];
+      grid->host_buffer[i] = sum;
     }
 
   } // end of omp parallel region
