@@ -157,7 +157,9 @@ static inline int exp_table_num_squarings(const int index_min[3],
     max_exponent = fmax(max_exponent, zetp * (fmax(a2, b2) + 2.0 * ab));
   }
   int n = 0;
-  while (max_exponent / (1 << n) > 230.0) { // exp(230) = 1e100
+  double scaled = max_exponent;
+  while (scaled > 230.0) { // exp(230) = 1e100
+    scaled *= 0.5;
     n++;
   }
   return n;

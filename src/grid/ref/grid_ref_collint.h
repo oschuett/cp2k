@@ -481,33 +481,12 @@ general_fill_exp_table(const int idir, const int jdir, const int index_min[3],
   const double h_ij = dh[idir][0] * dh[jdir][0] + dh[idir][1] * dh[jdir][1] +
                       dh[idir][2] * dh[jdir][2];
 
-  for (int i = index_min[idir]; i <= index_max[idir]; i++) {
-    const double di = i - gp[idir];
-    const double rii = di * di * h_ii;
-    const double rij_unit = di * h_ij;
-    const double exp_ij_unit = exp(-zetp * 2.0 * rij_unit);
-
-    // compute exponentials symmetrically around cube center
-    const int j_center = (int)gp[jdir];
-    const double dj_center = j_center - gp[jdir];
-    const double rij_center = dj_center * rij_unit;
-    const double exp_ij_center = exp(-zetp * (rii + 2.0 * rij_center));
-
-    // above center
-    double exp_ij = exp_ij_center;
-    for (int j = j_center; j <= index_max[jdir]; j++) {
+  for (int j = index_min[jdir]; j <= index_max[jdir]; j++) {
+    const double dj = j - gp[jdir];
+    for (int i = index_min[idir]; i <= index_max[idir]; i++) {
+      const double di = i - gp[idir];
       const int idx = (j - index_min[jdir]) * stride_i + i - index_min[idir];
-      exp_table[idx] = exp_ij; // exp(-zetp * (di*di*h_ii + 2*di*dj*h_ij));
-      exp_ij *= exp_ij_unit;
-    }
-
-    // below center
-    const double exp_ij_unit_inv = 1.0 / exp_ij_unit;
-    exp_ij = exp_ij_center * exp_ij_unit_inv;
-    for (int j = j_center - 1; j >= index_min[jdir]; j--) {
-      const int idx = (j - index_min[jdir]) * stride_i + i - index_min[idir];
-      exp_table[idx] = exp_ij; // exp(-zetp * (di*di*h_ii + 2*di*dj*h_ij));
-      exp_ij *= exp_ij_unit_inv;
+      exp_table[idx] = exp(-zetp * (di * di * h_ii + 2.0 * di * dj * h_ij));
     }
   }
 }
@@ -593,7 +572,7 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
   // Precompute exponentials for exp(-zetp*r**2 / 2**num_squarings).
   const int num_squarings =
       exp_table_num_squarings(index_min, index_max, zetp, dh, gp);
-  const double zetp_tab = zetp / (1 << num_squarings);
+  const double zetp_tab = ldexp(zetp, -num_squarings);
   double exp_ij[range_i * range_j];
   general_fill_exp_table(0, 1, index_min, index_max, zetp_tab, dh, gp, exp_ij);
   double exp_jk[range_j * range_k];
@@ -631,6 +610,26 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
 }
 
 /*******************************************************************************
+ * \brief Multiplies a homogeneous polynomial of total degree deg in (u, v, w)
+ *        by the linear form (h0 * u + h1 * v + h2 * w).
+ ******************************************************************************/
+static inline void poly_mul_linear_form(const int deg, const int lp1,
+                                        const double h0, const double h1,
+                                        const double h2, const double *src,
+                                        double *dst) {
+  memset(dst, 0, (size_t)lp1 * lp1 * lp1 * sizeof(double));
+  for (int kl = 0; kl <= deg; kl++) {
+    for (int jl = 0; jl <= deg - kl; jl++) {
+      const int il = deg - kl - jl;
+      const double val = src[kl * lp1 * lp1 + jl * lp1 + il];
+      dst[kl * lp1 * lp1 + jl * lp1 + (il + 1)] += h0 * val;
+      dst[kl * lp1 * lp1 + (jl + 1) * lp1 + il] += h1 * val;
+      dst[(kl + 1) * lp1 * lp1 + jl * lp1 + il] += h2 * val;
+    }
+  }
+}
+
+/*******************************************************************************
  * \brief Transforms coefficients C_xyz into C_ijk.
  * \author Ole Schuett
  ******************************************************************************/
@@ -639,64 +638,51 @@ general_cxyz_to_cijk(const int lp, const double dh[3][3],
                      GRID_CONST_WHEN_COLLOCATE double *cxyz,
                      GRID_CONST_WHEN_INTEGRATE double *cijk) {
 
-  // transform P_{lxp,lyp,lzp} into a P_{lip,ljp,lkp} such that
-  // sum_{lxp,lyp,lzp} P_{lxp,lyp,lzp} (x-x_p)**lxp (y-y_p)**lyp (z-z_p)**lzp =
-  // sum_{lip,ljp,lkp} P_{lip,ljp,lkp} (i-i_p)**lip (j-j_p)**ljp (k-k_p)**lkp
+  // Transform P_{lx,ly,lz} into P_{il,jl,kl} such that
+  //   sum_{lx,ly,lz} P_{lx,ly,lz} (x-x_p)**lx (y-y_p)**ly (z-z_p)**lz =
+  //   sum_{il,jl,kl} P_{il,jl,kl} (i-i_p)**il (j-j_p)**jl (k-k_p)**kl
+  // by iteratively multiplying by the linear forms
+  //   x_d = dh[0][d]*(i-i_p) + dh[1][d]*(j-j_p) + dh[2][d]*(k-k_p).
+  const int lp1 = lp + 1;
+  const size_t n = (size_t)lp1 * lp1 * lp1;
+  double poly_z[n], poly_yz[n], poly_xyz[n], tmp[n];
+  memset(poly_z, 0, n * sizeof(double));
+  poly_z[0] = 1.0;
 
-  // transform using multinomials
-  double hmatgridp[lp + 1][3][3];
-  for (int i = 0; i < 3; i++) {
-    for (int j = 0; j < 3; j++) {
-      hmatgridp[0][j][i] = 1.0;
-      for (int k = 1; k <= lp; k++) {
-        hmatgridp[k][j][i] = hmatgridp[k - 1][j][i] * dh[j][i];
-      }
-    }
-  }
-
-  const int lpx = lp;
-  for (int klx = 0; klx <= lpx; klx++) {
-    for (int jlx = 0; jlx <= lpx - klx; jlx++) {
-      for (int ilx = 0; ilx <= lpx - klx - jlx; ilx++) {
-        const int lx = ilx + jlx + klx;
-        const int lpy = lp - lx;
-        for (int kly = 0; kly <= lpy; kly++) {
-          for (int jly = 0; jly <= lpy - kly; jly++) {
-            for (int ily = 0; ily <= lpy - kly - jly; ily++) {
-              const int ly = ily + jly + kly;
-              const int lpz = lp - lx - ly;
-              for (int klz = 0; klz <= lpz; klz++) {
-                for (int jlz = 0; jlz <= lpz - klz; jlz++) {
-                  for (int ilz = 0; ilz <= lpz - klz - jlz; ilz++) {
-                    const int lz = ilz + jlz + klz;
-                    const int il = ilx + ily + ilz;
-                    const int jl = jlx + jly + jlz;
-                    const int kl = klx + kly + klz;
-                    const int lp1 = lp + 1;
-                    const int cijk_index =
-                        kl * lp1 * lp1 + jl * lp1 + il; // [kl,jl,il]
-                    const int cxyz_index =
-                        lz * lp1 * lp1 + ly * lp1 + lx; // [lz,ly,lx]
-                    const double p =
-                        hmatgridp[ilx][0][0] * hmatgridp[jlx][1][0] *
-                        hmatgridp[klx][2][0] * hmatgridp[ily][0][1] *
-                        hmatgridp[jly][1][1] * hmatgridp[kly][2][1] *
-                        hmatgridp[ilz][0][2] * hmatgridp[jlz][1][2] *
-                        hmatgridp[klz][2][2] * fac(lx) * fac(ly) * fac(lz) /
-                        (fac(ilx) * fac(ily) * fac(ilz) * fac(jlx) * fac(jly) *
-                         fac(jlz) * fac(klx) * fac(kly) * fac(klz));
+  for (int lz = 0; lz <= lp; lz++) {
+    memcpy(poly_yz, poly_z, n * sizeof(double));
+    for (int ly = 0; ly <= lp - lz; ly++) {
+      memcpy(poly_xyz, poly_yz, n * sizeof(double));
+      for (int lx = 0; lx <= lp - lz - ly; lx++) {
+        const int deg = lx + ly + lz;
+        const int cxyz_index = lz * lp1 * lp1 + ly * lp1 + lx;
+        for (int kl = 0; kl <= deg; kl++) {
+          for (int jl = 0; jl <= deg - kl; jl++) {
+            const int il = deg - kl - jl;
+            const int cijk_index = kl * lp1 * lp1 + jl * lp1 + il;
+            const double p = poly_xyz[cijk_index];
 #if (GRID_DO_COLLOCATE)
-                    cijk[cijk_index] += cxyz[cxyz_index] * p; // collocate
+            cijk[cijk_index] += cxyz[cxyz_index] * p; // collocate
 #else
-                    cxyz[cxyz_index] += cijk[cijk_index] * p; // integrate
+            cxyz[cxyz_index] += cijk[cijk_index] * p; // integrate
 #endif
-                  }
-                }
-              }
-            }
           }
         }
+        if (lx < lp - lz - ly) {
+          poly_mul_linear_form(deg, lp1, dh[0][0], dh[1][0], dh[2][0], poly_xyz,
+                               tmp);
+          memcpy(poly_xyz, tmp, n * sizeof(double));
+        }
       }
+      if (ly < lp - lz) {
+        poly_mul_linear_form(lz + ly, lp1, dh[0][1], dh[1][1], dh[2][1],
+                             poly_yz, tmp);
+        memcpy(poly_yz, tmp, n * sizeof(double));
+      }
+    }
+    if (lz < lp) {
+      poly_mul_linear_form(lz, lp1, dh[0][2], dh[1][2], dh[2][2], poly_z, tmp);
+      memcpy(poly_z, tmp, n * sizeof(double));
     }
   }
 }
