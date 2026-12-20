@@ -28,65 +28,42 @@
  * \author Ole Schuett
  ******************************************************************************/
 static inline void
-ortho_cx_to_grid(const int lp, const int k1, const int k2, const int j1,
-                 const int j2, const int cmax,
+ortho_cx_to_grid(const int lp, const int k, const int j, const int cmax,
                  const double pol[3][lp + 1][2 * cmax + 1],
                  const int map[3][2 * cmax + 1], const double dh[3][3],
                  const double dh_inv[3][3], const double kremain,
                  const int npts_local[3], GRID_CONST_WHEN_COLLOCATE double *cx,
                  GRID_CONST_WHEN_INTEGRATE double *grid) {
 
-  const int kg1 = map[2][k1 + cmax];
-  const int kg2 = map[2][k2 + cmax];
-  const int jg1 = map[1][j1 + cmax];
-  const int jg2 = map[1][j2 + cmax];
+  const int kg = map[2][k + cmax];
+  const int jg = map[1][j + cmax];
 
-  // For this innermost dimension we're going sequentially instead of in pairs.
-  // Hence we're processing four points at once, which is well suited for AVX2.
-  const int jd = (2 * j1 - 1) / 2; // distance from center in grid points
-  const double jr = jd * dh[1][1]; // distance from center in a.u.
+  // Points 0 and 1 have distance 0 from the cube center, -1 and 2 distance 1,
+  // etc., matching the even-sized paired cube bounds used by the CPU/GPU
+  // orthorhombic kernels.
+  const int jd = (j <= 0) ? -j : (j - 1);
+  const double jr = jd * dh[1][1];
   const double jremain = kremain - jr * jr;
   const int istart = (int)ceil(-1e-8 - sqrt(fmax(0.0, jremain)) * dh_inv[0][0]);
   const int iend = 1 - istart;
 
+  const int base = kg * npts_local[1] * npts_local[0] + jg * npts_local[0];
   for (int i = istart; i <= iend; i++) {
     const int ig = map[0][i + cmax];
-
-    const int stride = npts_local[1] * npts_local[0];
-    const int grid_index_0 = kg1 * stride + jg1 * npts_local[0] + ig;
-    const int grid_index_1 = kg2 * stride + jg1 * npts_local[0] + ig;
-    const int grid_index_2 = kg1 * stride + jg2 * npts_local[0] + ig;
-    const int grid_index_3 = kg2 * stride + jg2 * npts_local[0] + ig;
-
-    GRID_CONST_WHEN_INTEGRATE double *grid_0 = &grid[grid_index_0];
-    GRID_CONST_WHEN_INTEGRATE double *grid_1 = &grid[grid_index_1];
-    GRID_CONST_WHEN_INTEGRATE double *grid_2 = &grid[grid_index_2];
-    GRID_CONST_WHEN_INTEGRATE double *grid_3 = &grid[grid_index_3];
+    const int grid_index = base + ig;
 
 #if (GRID_DO_COLLOCATE)
     // collocate
-    double reg[4] = {0.0, 0.0, 0.0, 0.0};
+    double reg = 0.0;
     for (int lxp = 0; lxp <= lp; lxp++) {
-      const double p = pol[0][lxp][i + cmax];
-      reg[0] += cx[lxp * 4 + 0] * p;
-      reg[1] += cx[lxp * 4 + 1] * p;
-      reg[2] += cx[lxp * 4 + 2] * p;
-      reg[3] += cx[lxp * 4 + 3] * p;
+      reg += cx[lxp] * pol[0][lxp][i + cmax];
     }
-    *grid_0 += reg[0];
-    *grid_1 += reg[1];
-    *grid_2 += reg[2];
-    *grid_3 += reg[3];
-
+    grid[grid_index] += reg;
 #else
     // integrate
-    const double reg[4] = {*grid_0, *grid_1, *grid_2, *grid_3};
+    const double reg = grid[grid_index];
     for (int lxp = 0; lxp <= lp; lxp++) {
-      const double p = pol[0][lxp][i + cmax];
-      cx[lxp * 4 + 0] += reg[0] * p;
-      cx[lxp * 4 + 1] += reg[1] * p;
-      cx[lxp * 4 + 2] += reg[2] * p;
-      cx[lxp * 4 + 3] += reg[3] * p;
+      cx[lxp] += reg * pol[0][lxp][i + cmax];
     }
 #endif
   }
@@ -96,30 +73,19 @@ ortho_cx_to_grid(const int lp, const int k1, const int k2, const int j1,
  * \brief Transforms coefficients C_xy into C_x by fixing grid index j.
  * \author Ole Schuett
  ******************************************************************************/
-static inline void ortho_cxy_to_cx(const int lp, const int j1, const int j2,
-                                   const int cmax,
+static inline void ortho_cxy_to_cx(const int lp, const int j, const int cmax,
                                    const double pol[3][lp + 1][2 * cmax + 1],
                                    GRID_CONST_WHEN_COLLOCATE double *cxy,
                                    GRID_CONST_WHEN_INTEGRATE double *cx) {
 
   for (int lyp = 0; lyp <= lp; lyp++) {
+    const double p = pol[1][lyp][j + cmax];
     for (int lxp = 0; lxp <= lp - lyp; lxp++) {
-      const double p1 = pol[1][lyp][j1 + cmax];
-      const double p2 = pol[1][lyp][j2 + cmax];
-      const int cxy_index = lyp * (lp + 1) * 2 + lxp * 2; // [lyp, lxp, 0]
-
+      const int cxy_index = lyp * (lp + 1) + lxp; // [lyp, lxp]
 #if (GRID_DO_COLLOCATE)
-      // collocate
-      cx[lxp * 4 + 0] += cxy[cxy_index + 0] * p1;
-      cx[lxp * 4 + 1] += cxy[cxy_index + 1] * p1;
-      cx[lxp * 4 + 2] += cxy[cxy_index + 0] * p2;
-      cx[lxp * 4 + 3] += cxy[cxy_index + 1] * p2;
+      cx[lxp] += cxy[cxy_index] * p; // collocate
 #else
-      // integrate
-      cxy[cxy_index + 0] += cx[lxp * 4 + 0] * p1;
-      cxy[cxy_index + 1] += cx[lxp * 4 + 1] * p1;
-      cxy[cxy_index + 0] += cx[lxp * 4 + 2] * p2;
-      cxy[cxy_index + 1] += cx[lxp * 4 + 3] * p2;
+      cxy[cxy_index] += cx[lxp] * p; // integrate
 #endif
     }
   }
@@ -130,69 +96,57 @@ static inline void ortho_cxy_to_cx(const int lp, const int j1, const int j2,
  * \author Ole Schuett
  ******************************************************************************/
 static inline void ortho_cxy_to_grid(
-    const int lp, const int k1, const int k2, const int cmax,
+    const int lp, const int k, const int cmax,
     const double pol[3][lp + 1][2 * cmax + 1], const int map[3][2 * cmax + 1],
     const double dh[3][3], const double dh_inv[3][3], const double disr_radius,
     const int npts_local[3], GRID_CONST_WHEN_COLLOCATE double *cxy,
     GRID_CONST_WHEN_INTEGRATE double *grid) {
 
-  // The cube contains an even number of grid points in each direction and
-  // collocation is always performed on a pair of two opposing grid points.
-  // Hence, the points with index 0 and 1 are both assigned distance zero via
-  // the formular distance=(2*index-1)/2.
-
-  const int kd = (2 * k1 - 1) / 2; // distance from center in grid points
-  const double kr = kd * dh[2][2]; // distance from center in a.u.
+  const int kd = (k <= 0) ? -k : (k - 1);
+  const double kr = kd * dh[2][2];
   const double kremain = disr_radius * disr_radius - kr * kr;
   const int jstart = (int)ceil(-1e-8 - sqrt(fmax(0.0, kremain)) * dh_inv[1][1]);
+  const int jend = 1 - jstart;
 
-  const size_t cx_size = (lp + 1) * 4;
+  const size_t cx_size = lp + 1;
   double cx[cx_size];
-  for (int j1 = jstart; j1 <= 0; j1++) {
-    const int j2 = 1 - j1;
+  for (int j = jstart; j <= jend; j++) {
     memset(cx, 0, cx_size * sizeof(double));
 
 #if (GRID_DO_COLLOCATE)
     // collocate
-    ortho_cxy_to_cx(lp, j1, j2, cmax, pol, cxy, cx);
-    ortho_cx_to_grid(lp, k1, k2, j1, j2, cmax, pol, map, dh, dh_inv, kremain,
-                     npts_local, cx, grid);
+    ortho_cxy_to_cx(lp, j, cmax, pol, cxy, cx);
+    ortho_cx_to_grid(lp, k, j, cmax, pol, map, dh, dh_inv, kremain, npts_local,
+                     cx, grid);
 #else
     // integrate
-    ortho_cx_to_grid(lp, k1, k2, j1, j2, cmax, pol, map, dh, dh_inv, kremain,
-                     npts_local, cx, grid);
-    ortho_cxy_to_cx(lp, j1, j2, cmax, pol, cxy, cx);
+    ortho_cx_to_grid(lp, k, j, cmax, pol, map, dh, dh_inv, kremain, npts_local,
+                     cx, grid);
+    ortho_cxy_to_cx(lp, j, cmax, pol, cxy, cx);
 #endif
   }
 }
 
 /*******************************************************************************
- * \brief Transforms coefficients C_xyz into C_xz by fixing grid index k.
+ * \brief Transforms coefficients C_xyz into C_xy by fixing grid index k.
  * \author Ole Schuett
  ******************************************************************************/
-static inline void ortho_cxyz_to_cxy(const int lp, const int k1, const int k2,
-                                     const int cmax,
+static inline void ortho_cxyz_to_cxy(const int lp, const int k, const int cmax,
                                      const double pol[3][lp + 1][2 * cmax + 1],
                                      GRID_CONST_WHEN_COLLOCATE double *cxyz,
                                      GRID_CONST_WHEN_INTEGRATE double *cxy) {
 
   for (int lzp = 0; lzp <= lp; lzp++) {
+    const double p = pol[2][lzp][k + cmax];
     for (int lyp = 0; lyp <= lp - lzp; lyp++) {
       for (int lxp = 0; lxp <= lp - lzp - lyp; lxp++) {
-        const double p1 = pol[2][lzp][k1 + cmax];
-        const double p2 = pol[2][lzp][k2 + cmax];
         const int cxyz_index =
             lzp * (lp + 1) * (lp + 1) + lyp * (lp + 1) + lxp; // [lzp, lyp, lxp]
-        const int cxy_index = lyp * (lp + 1) * 2 + lxp * 2;   // [lyp, lxp, 0]
-
+        const int cxy_index = lyp * (lp + 1) + lxp;           // [lyp, lxp]
 #if (GRID_DO_COLLOCATE)
-        // collocate
-        cxy[cxy_index + 0] += cxyz[cxyz_index] * p1;
-        cxy[cxy_index + 1] += cxyz[cxyz_index] * p2;
+        cxy[cxy_index] += cxyz[cxyz_index] * p; // collocate
 #else
-        // integrate
-        cxyz[cxyz_index] += cxy[cxy_index + 0] * p1;
-        cxyz[cxyz_index] += cxy[cxy_index + 1] * p2;
+        cxyz[cxyz_index] += cxy[cxy_index] * p; // integrate
 #endif
       }
     }
@@ -256,37 +210,16 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
   // cmax = MAXVAL(ub_cube)
   const int cmax = imax(imax(ub_cube[0], ub_cube[1]), ub_cube[2]);
 
-  // Precompute (x-xp)**lp*exp(..) for each direction.
+  // Precompute (x-xp)**icoef * exp(-zetp*(x-xp)**2) for each direction.
   double pol_mutable[3][lp + 1][2 * cmax + 1];
   for (int idir = 0; idir < 3; idir++) {
     const double dr = dh[idir][idir];
     const double ro = roffset[idir];
-    //  Reuse the result from the previous gridpoint to avoid to many exps:
-    //  exp( -a*(x+d)**2) = exp(-a*x**2)*exp(-2*a*x*d)*exp(-a*d**2)
-    //  exp(-2*a*(x+d)*d) = exp(-2*a*x*d)*exp(-2*a*d**2)
-    const double t_exp_1 = exp(-zetp * pow(dr, 2));
-    const double t_exp_2 = pow(t_exp_1, 2);
-    double t_exp_min_1 = exp(-zetp * pow(+dr - ro, 2));
-    double t_exp_min_2 = exp(-2 * zetp * (+dr - ro) * (-dr));
-    for (int ig = 0; ig >= lb_cube[idir]; ig--) {
+    for (int ig = lb_cube[idir]; ig <= ub_cube[idir]; ig++) {
       const double rpg = ig * dr - ro;
-      t_exp_min_1 *= t_exp_min_2 * t_exp_1;
-      t_exp_min_2 *= t_exp_2;
-      double pg = t_exp_min_1;
+      double pg = exp(-zetp * rpg * rpg);
       for (int icoef = 0; icoef <= lp; icoef++) {
-        pol_mutable[idir][icoef][ig + cmax] = pg; // exp(-zetp*rpg**2)
-        pg *= rpg;
-      }
-    }
-    double t_exp_plus_1 = exp(-zetp * pow(-ro, 2));
-    double t_exp_plus_2 = exp(-2 * zetp * (-ro) * (+dr));
-    for (int ig = 0; ig >= lb_cube[idir]; ig--) {
-      const double rpg = (1 - ig) * dr - ro;
-      t_exp_plus_1 *= t_exp_plus_2 * t_exp_1;
-      t_exp_plus_2 *= t_exp_2;
-      double pg = t_exp_plus_1;
-      for (int icoef = 0; icoef <= lp; icoef++) {
-        pol_mutable[idir][icoef][1 - ig + cmax] = pg; // exp(-zetp*rpg**2)
+        pol_mutable[idir][icoef][ig + cmax] = pg;
         pg *= rpg;
       }
     }
@@ -305,23 +238,23 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
   const int (*map)[2 * cmax + 1] = (const int (*)[2 * cmax + 1]) map_mutable;
 
   // Loop over k dimension of the cube.
-  const int kstart = (int)ceil(-1e-8 - disr_radius * dh_inv[2][2]);
-  const size_t cxy_size = (lp + 1) * (lp + 1) * 2;
+  const int kstart = lb_cube[2];
+  const int kend = ub_cube[2];
+  const size_t cxy_size = (lp + 1) * (lp + 1);
   double cxy[cxy_size];
-  for (int k1 = kstart; k1 <= 0; k1++) {
-    const int k2 = 1 - k1;
+  for (int k = kstart; k <= kend; k++) {
     memset(cxy, 0, cxy_size * sizeof(double));
 
 #if (GRID_DO_COLLOCATE)
     // collocate
-    ortho_cxyz_to_cxy(lp, k1, k2, cmax, pol, cxyz, cxy);
-    ortho_cxy_to_grid(lp, k1, k2, cmax, pol, map, dh, dh_inv, disr_radius,
+    ortho_cxyz_to_cxy(lp, k, cmax, pol, cxyz, cxy);
+    ortho_cxy_to_grid(lp, k, cmax, pol, map, dh, dh_inv, disr_radius,
                       npts_local, cxy, grid);
 #else
     // integrate
-    ortho_cxy_to_grid(lp, k1, k2, cmax, pol, map, dh, dh_inv, disr_radius,
+    ortho_cxy_to_grid(lp, k, cmax, pol, map, dh, dh_inv, disr_radius,
                       npts_local, cxy, grid);
-    ortho_cxyz_to_cxy(lp, k1, k2, cmax, pol, cxyz, cxy);
+    ortho_cxyz_to_cxy(lp, k, cmax, pol, cxyz, cxy);
 #endif
   }
 }
